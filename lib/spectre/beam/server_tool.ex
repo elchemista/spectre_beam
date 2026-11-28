@@ -8,7 +8,7 @@ defmodule Spectre.Beam.ServerTool do
   reconciliation; Beam owns provider delivery and idempotency receipts.
   """
   alias Spectre.Beam.{Config, Endpoint, Outbound, Receipt, Runtime}
-  @value :"Elixir.Spectre.GAM.Canonical.Value"
+  @value :"Elixir.Spectre.GAM.Value"
 
   if Code.ensure_loaded?(Spectre.Server.GAM.EffectAdapter) do
     @behaviour Spectre.Server.GAM.EffectAdapter

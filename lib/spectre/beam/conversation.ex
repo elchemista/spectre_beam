@@ -13,15 +13,15 @@ defmodule Spectre.Beam.Conversation do
     * **Coalescing** — several messages sent in quick succession become one
       turn instead of a burst of interleaved answers. Off by default; a chat
       channel usually wants a few hundred milliseconds.
-    * **Cancellation** — `cancel/2` kills the running turn without disturbing
+    * **Cancellation** — `cancel/1` cancels the foreground interaction without disturbing
       the queue behind it.
     * **Typing lifecycle** — `:typing` events bracket the actual turn instead
       of a UI guessing from a timer.
     * **Replay** — a bounded transcript of stamped events lets a surface that
       reconnects ask for what it missed.
 
-  The turn itself runs in a supervised task, so `status/2`, `history/3` and
-  `cancel/2` answer immediately while a model call is in flight.
+  The AgentServer runs the turn in its own process, so `status/2`, `history/3` and
+  `cancel/1` answer immediately while a model call is in flight.
   """
 
   use GenServer, restart: :temporary
@@ -30,7 +30,6 @@ defmodule Spectre.Beam.Conversation do
   alias Spectre.Beam.Content
   alias Spectre.Beam.Event
   alias Spectre.Beam.Gateway.Spec
-  alias Spectre.Beam.Identity
   alias Spectre.Beam.Inbound
   alias Spectre.Beam.Outbound
   alias Spectre.Beam.Outbox
@@ -40,8 +39,8 @@ defmodule Spectre.Beam.Conversation do
   alias Spectre.Beam.Telemetry
 
   @registry Spectre.Beam.Registry
-  @task_supervisor Spectre.Beam.TaskSupervisor
-  @spectre_supervisor :"Elixir.Spectre.Supervisor"
+  @spectre :"Elixir.Spectre"
+  @server :"Elixir.Spectre.Server"
 
   @doc false
   @spec child_spec({Spec.t(), Ref.t()}) :: Supervisor.child_spec()
@@ -100,7 +99,7 @@ defmodule Spectre.Beam.Conversation do
   end
 
   @doc "Stops the turn currently in flight, keeping queued messages."
-  @spec cancel(Ref.t()) :: :ok
+  @spec cancel(Ref.t()) :: :ok | {:error, :not_current}
   def cancel(%Ref{} = ref) do
     GenServer.call(name(ref), :cancel)
   catch
@@ -139,8 +138,8 @@ defmodule Spectre.Beam.Conversation do
       target: nil,
       target_monitor: nil,
       status: :idle,
-      task: nil,
-      current: nil,
+      interaction: nil,
+      routes: [],
       claims: [],
       pending: :queue.new(),
       pending_count: 0,
@@ -194,21 +193,12 @@ defmodule Spectre.Beam.Conversation do
     {:reply, retained(state, opts), state}
   end
 
-  def handle_call(:cancel, _from, %{task: nil} = state), do: {:reply, :ok, state}
-
-  def handle_call(:cancel, _from, state) do
-    _exit = Task.shutdown(state.task, :brutal_kill)
-
-    state =
-      state
-      |> release_claims()
-      |> emit(:status, %{status: :cancelled})
-      |> Map.merge(%{task: nil, current: nil, status: :idle})
-      |> emit_typing(false)
-      |> maybe_start()
-
-    {:reply, :ok, state}
+  def handle_call(:cancel, _from, %{interaction: {target, id}} = state) do
+    result = apply(@server, :cancel, [target, id])
+    {:reply, result, state}
   end
+
+  def handle_call(:cancel, _from, state), do: {:reply, :ok, state}
 
   @impl GenServer
   def handle_info(:coalesce, state) do
@@ -220,17 +210,14 @@ defmodule Spectre.Beam.Conversation do
     end
   end
 
-  def handle_info({ref, result}, %{task: %Task{ref: ref}} = state) do
-    Process.demonitor(ref, [:flush])
-    {:noreply, finish_turn(state, result)}
-  end
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{target_monitor: ref} = state) do
+    state = %{state | target: nil, target_monitor: nil}
 
-  def handle_info({:DOWN, ref, :process, _pid, reason}, %{task: %Task{ref: ref}} = state) do
-    {:noreply, finish_turn(state, {:error, {:beam_turn_crashed, reason}})}
-  end
-
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, %{target_monitor: ref} = state) do
-    {:noreply, %{state | target: nil, target_monitor: nil}}
+    if state.interaction do
+      {:noreply, finish_turn(state, {:error, {:beam_server_stopped, reason}})}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info(:idle_timeout, %{status: :idle, pending_count: 0} = state) do
@@ -239,10 +226,32 @@ defmodule Spectre.Beam.Conversation do
 
   def handle_info(:idle_timeout, state), do: {:noreply, arm_idle(state)}
 
+  def handle_info({@server, target, {:response, id, text, opts}}, state) when is_binary(text) do
+    key = {target, id}
+
+    case List.keyfind(state.routes, key, 0) do
+      {^key, inbound, counter} ->
+        message = opts[:message_id] || "#{id}:#{counter}"
+        turn = %{interaction: id, output: text, message_id: message}
+        routes = List.keyreplace(state.routes, key, 0, {key, inbound, counter + 1})
+
+        {:noreply,
+         send_reply(%{state | routes: routes}, inbound, text, "beam-reply:" <> message, turn)}
+
+      nil ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({@server, target, {:turn_finished, id}}, %{interaction: {target, id}} = state) do
+    {:noreply, finish_turn(state, :completed)}
+  end
+
   def handle_info(_message, state), do: {:noreply, state}
 
   @impl GenServer
   def terminate(_reason, state) do
+    if state.channel.scope != :instance and is_pid(state.target), do: stop_owned(state.target)
     Registry.unregister(@registry, Ref.key(state.ref))
     Sequence.forget(Ref.topic(state.ref))
 
@@ -253,6 +262,12 @@ defmodule Spectre.Beam.Conversation do
     })
 
     :ok
+  end
+
+  defp stop_owned(pid) do
+    GenServer.stop(pid, :normal)
+  catch
+    :exit, _ -> :ok
   end
 
   @spec enqueue(map(), Inbound.t(), term()) :: map()
@@ -321,14 +336,12 @@ defmodule Spectre.Beam.Conversation do
     end
   end
 
-  # The input is built here rather than inside the task: a malformed inbound is
-  # a boundary failure, and reporting it without ever marking the conversation
-  # busy keeps the queue moving.
+  # Reject malformed inputs before claiming an active turn.
   @spec dispatch_turn(map(), term(), Inbound.t(), [term()]) :: map()
   defp dispatch_turn(state, target, inbound, claims) do
     case build_input(inbound) do
       {:ok, input} ->
-        spawn_turn(state, target, input, inbound, claims)
+        submit_turn(state, target, input, inbound, claims)
 
       {:error, reason} ->
         state
@@ -338,8 +351,8 @@ defmodule Spectre.Beam.Conversation do
     end
   end
 
-  @spec spawn_turn(map(), term(), term(), Inbound.t(), [term()]) :: map()
-  defp spawn_turn(state, target, input, inbound, claims) do
+  @spec submit_turn(map(), term(), term(), Inbound.t(), [term()]) :: map()
+  defp submit_turn(state, target, input, inbound, claims) do
     turn_opts =
       state.channel.turn_opts
       |> Keyword.merge(state.spec.turn_opts)
@@ -347,15 +360,44 @@ defmodule Spectre.Beam.Conversation do
 
     metadata = %{gateway: state.spec.name, endpoint: state.ref.endpoint}
 
-    task =
-      Task.Supervisor.async_nolink(@task_supervisor, fn ->
-        Telemetry.span(:turn, metadata, fn -> Runtime.turn(target, input, turn_opts) end)
+    state = %{state | claims: claims, status: {:running, now()}}
+    state = state |> emit(:status, %{status: :running}) |> emit_typing(true)
+
+    result =
+      Telemetry.span(:turn, metadata, fn ->
+        if target == :subject do
+          Spectre.Beam.Gateway.Holder.subject_turn(
+            state.spec,
+            state.agent,
+            inbound,
+            input,
+            turn_opts
+          )
+        else
+          Runtime.turn(target, input, turn_opts)
+        end
       end)
 
-    state
-    |> Map.merge(%{task: task, current: inbound, claims: claims, status: {:running, now()}})
-    |> emit(:status, %{status: :running})
-    |> emit_typing(true)
+    case result do
+      {:ok, %{interaction: id} = accepted} ->
+        target = Map.get(accepted, :target, target)
+        key = {target, id}
+        {keep, expired} = Enum.split(state.routes, 255)
+
+        if state.channel.scope == :instance do
+          Registry.register(@registry, {:interaction, key}, nil)
+
+          Enum.each(expired, fn {key, _, _} ->
+            Registry.unregister(@registry, {:interaction, key})
+          end)
+        end
+
+        state = monitor_target(state, target)
+        %{state | routes: [{key, inbound, 0} | keep], interaction: key}
+
+      error ->
+        finish_turn(state, error)
+    end
   end
 
   @spec build_input(Inbound.t()) :: {:ok, term()} | {:error, term()}
@@ -367,13 +409,11 @@ defmodule Spectre.Beam.Conversation do
 
   @spec finish_turn(map(), term()) :: map()
   defp finish_turn(state, result) do
-    inbound = state.current
-
     state =
       state
-      |> Map.merge(%{task: nil, current: nil, status: :idle, turns: state.turns + 1})
+      |> Map.merge(%{interaction: nil, status: :idle, turns: state.turns + 1})
       |> emit_typing(false)
-      |> handle_result(result, inbound)
+      |> handle_result(result)
       |> emit(:status, %{status: :idle})
 
     state
@@ -381,29 +421,16 @@ defmodule Spectre.Beam.Conversation do
     |> maybe_start()
   end
 
-  @spec handle_result(map(), term(), Inbound.t() | nil) :: map()
-  defp handle_result(state, {:ok, turn}, %Inbound{} = inbound) when is_map(turn) do
-    state = complete_claims(state)
+  @spec handle_result(map(), term()) :: map()
+  defp handle_result(state, :completed), do: complete_claims(state)
 
-    case Runtime.observable_reply(turn, inbound) do
-      {:ok, text, idempotency_key} ->
-        send_reply(state, inbound, text, idempotency_key, turn)
-
-      :none ->
-        emit(state, :status, %{status: :silent, turn: turn_summary(turn)})
-
-      {:error, reason} ->
-        emit(state, :error, %{stage: :reply, reason: reason})
-    end
-  end
-
-  defp handle_result(state, {:error, reason}, _inbound) do
+  defp handle_result(state, {:error, reason}) do
     state
     |> release_claims()
     |> emit(:error, %{stage: :turn, reason: reason})
   end
 
-  defp handle_result(state, other, _inbound) do
+  defp handle_result(state, other) do
     state
     |> release_claims()
     |> emit(:error, %{stage: :turn, reason: {:invalid_spectre_turn_reply, other}})
@@ -422,7 +449,12 @@ defmodule Spectre.Beam.Conversation do
         metadata: %{kind: :reactive}
       })
 
-    state = emit(state, :reply, %{text: text, outbound: outbound, turn: turn_summary(turn)})
+    state =
+      emit(state, :reply, %{
+        text: text,
+        outbound: outbound,
+        turn: Map.take(turn, [:interaction, :message_id])
+      })
 
     case Outbox.enqueue(state.spec.name, state.ref.endpoint, outbound, ref: state.ref) do
       :ok -> state
@@ -434,45 +466,37 @@ defmodule Spectre.Beam.Conversation do
   end
 
   @spec resolve_target(map(), Inbound.t()) :: {:ok, map(), term()} | {:error, term()}
-  defp resolve_target(%{target: target} = state, _inbound) when not is_nil(target),
-    do: {:ok, state, target}
+  defp resolve_target(%{target: target, channel: %{scope: :session}} = state, _inbound)
+       when is_pid(target),
+       do: {:ok, state, target}
 
-  defp resolve_target(state, inbound) do
+  defp resolve_target(state, _inbound) do
     cond do
       not Runtime.spectre_available?() ->
         {:error, :spectre_not_available}
 
       state.channel.scope == :instance ->
-        start_instance(state, inbound)
-
-      state.channel.session? ->
-        start_session(state)
+        if state.spec.supervisor,
+          do: {:ok, state, :subject},
+          else: {:error, :beam_instance_supervisor_required}
 
       true ->
-        {:ok, state, state.agent}
-    end
-  end
-
-  @spec start_instance(map(), Inbound.t()) :: {:ok, map(), pid()} | {:error, term()}
-  defp start_instance(%{spec: %{supervisor: nil}}, _inbound),
-    do: {:error, :beam_instance_supervisor_required}
-
-  defp start_instance(state, inbound) do
-    case Identity.resolve_instance(state.spec.supervisor, state.agent, inbound, []) do
-      {:ok, pid} -> {:ok, monitor_target(state, pid), pid}
-      {:error, _reason} = error -> error
+        start_session(state)
     end
   end
 
   @spec start_session(map()) :: {:ok, map(), pid()} | {:error, term()}
-  defp start_session(%{spec: %{supervisor: nil}} = state), do: {:ok, state, state.agent}
-
   defp start_session(state) do
-    opts = [agent: state.agent, conversation_id: Ref.key(state.ref)]
+    opts = [agent: state.agent, consumer: self(), notify_turn_completion: true]
 
-    # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-    # credo:disable-for-next-line Credo.Check.Refactor.Apply
-    case apply(@spectre_supervisor, :summon, [state.spec.supervisor, state.agent, opts]) do
+    result =
+      if state.spec.supervisor do
+        apply(@spectre, :summon, [state.spec.supervisor, state.agent, opts])
+      else
+        apply(@spectre, :summon, [opts])
+      end
+
+    case result do
       {:ok, pid} -> {:ok, monitor_target(state, pid), pid}
       {:ok, pid, _info} -> {:ok, monitor_target(state, pid), pid}
       {:error, {:already_started, pid}} -> {:ok, monitor_target(state, pid), pid}
@@ -483,7 +507,10 @@ defmodule Spectre.Beam.Conversation do
   end
 
   @spec monitor_target(map(), pid()) :: map()
+  defp monitor_target(%{target: pid} = state, pid), do: state
+
   defp monitor_target(state, pid) do
+    if state.target_monitor, do: Process.demonitor(state.target_monitor, [:flush])
     %{state | target: pid, target_monitor: Process.monitor(pid)}
   end
 
@@ -491,7 +518,8 @@ defmodule Spectre.Beam.Conversation do
   # message keeps its own turn: messages that queued behind a slow answer must
   # not be silently merged into it.
   @spec drain_pending(map()) :: {[{Inbound.t(), term()}], map()}
-  defp drain_pending(%{channel: %{coalesce_ms: window}} = state) when window > 0 do
+  defp drain_pending(%{channel: %{coalesce_ms: window}} = state)
+       when window > 0 and state.channel.scope == :session do
     {:queue.to_list(state.pending), %{state | pending: :queue.new(), pending_count: 0}}
   end
 
@@ -621,15 +649,6 @@ defmodule Spectre.Beam.Conversation do
       inbound: inbound
     }
   end
-
-  @spec turn_summary(map()) :: map()
-  defp turn_summary(turn) do
-    %{decision: summarize(Map.get(turn, :decision)), observable: Map.get(turn, :observable)}
-  end
-
-  @spec summarize(term()) :: term()
-  defp summarize({tag, _payload}) when is_atom(tag), do: tag
-  defp summarize(other), do: other
 
   @spec server(pid() | Ref.t()) :: pid() | GenServer.name()
   defp server(pid) when is_pid(pid), do: pid

@@ -37,12 +37,10 @@ defmodule Spectre.Beam.Gateway do
     * `:agent` — the agent module answering by default. Without one the
       gateway runs transport-only: inbound events are published and never
       turned. A channel may override it with its own `:agent`.
-    * `:supervisor` — a `Spectre.Supervisor` name, required for `scope:
-      :instance` and for supervised sessions.
-    * `:scope` — `:session` (default) or `:instance`. Instance scope resolves
-      an authenticated principal to a Spectre Subject before every turn.
-    * `:session` — start a supervised `Spectre.Session` per conversation
-      instead of running stateless agent-module turns.
+    * `:supervisor` — a DynamicSupervisor for AgentServers, required for subject scope.
+    * `:scope` — `:session` owns an AgentServer per conversation. The historical
+      option `:instance` resolves each authenticated principal to a subject-scoped
+      AgentServer. Supply a `:resolve_subject` callback in turn options to look up authenticated identity IDs.
     * `:store` — the idempotency store. Defaults to a private
       `Spectre.Beam.Store.ETS` started by the gateway, which is bounded; an
       explicit value is used as given and must already be running.

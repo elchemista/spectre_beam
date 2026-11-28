@@ -1,6 +1,6 @@
 defmodule Spectre.Beam.Identity do
   @moduledoc """
-  Explicit bridge from authenticated channel principals to Spectre Instances.
+  Explicit bridge from authenticated channel principals to subject-scoped AgentServers.
 
   Core modules are invoked only when this boundary is used. This keeps Beam's
   dependency graph standalone while preserving Spectre's identity authority.
@@ -9,10 +9,8 @@ defmodule Spectre.Beam.Identity do
   alias Spectre.Beam.Inbound
 
   @agent_ref :"Elixir.Spectre.AgentRef"
-  @external_identity :"Elixir.Spectre.ExternalIdentity"
-  @instance_registry :"Elixir.Spectre.Instance.Registry"
+  @instance_registry :"Elixir.Spectre.Server.Registry"
   @run_value :"Elixir.Spectre.Run.Value"
-  @subject_registry :"Elixir.Spectre.Subject.Registry"
 
   @spec external_identity(Inbound.t(), keyword()) :: {:ok, term()} | {:error, term()}
   def external_identity(inbound, opts \\ [])
@@ -23,23 +21,26 @@ defmodule Spectre.Beam.Identity do
          :ok <- sender_present(inbound),
          {:ok, authenticated_at} <- authenticated_at(opts),
          {:ok, metadata} <- identity_metadata(opts),
-         :ok <- ensure_core(@external_identity) do
-      # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-      # credo:disable-for-lines:2 Credo.Check.Refactor.Apply
-      identity =
-        apply(@external_identity, :new, [
-          [
-            provider: :beam,
-            channel: inbound.channel_type,
-            endpoint: inbound.endpoint,
-            principal_id: inbound.sender,
-            authenticated_at: authenticated_at,
-            proof_ref: Keyword.get(opts, :proof_ref),
-            metadata: metadata
-          ]
-        ])
+         :ok <- ensure_core(@run_value),
+         :ok <- apply(@run_value, :validate, [opts[:proof_ref], [:beam, :proof_ref]]) do
+      identity = %{
+        provider: :beam,
+        channel: inbound.channel_type,
+        endpoint: inbound.endpoint,
+        id:
+          apply(@run_value, :token, [
+            "external-identity",
+            {:beam, inbound.channel_type, inbound.endpoint, inbound.sender}
+          ]),
+        authenticated_at: authenticated_at,
+        proof_ref: apply(@run_value, :logical_id, [opts[:proof_ref], "identity-proof"]),
+        metadata: metadata
+      }
 
-      {:ok, identity}
+      case apply(@run_value, :validate, [identity, [:beam, :external_identity]]) do
+        :ok -> {:ok, identity}
+        {:error, reason} -> {:error, {:invalid_beam_external_identity, inspect(reason)}}
+      end
     end
   rescue
     exception in [ArgumentError, KeyError] ->
@@ -58,26 +59,14 @@ defmodule Spectre.Beam.Identity do
 
   def resolve_instance(supervisor, agent, %Inbound{} = inbound, opts) when is_list(opts) do
     with :ok <- keyword_options(opts),
-         subject_registry_server = Keyword.get(opts, :subject_registry, @subject_registry),
-         instance_registry_name = Keyword.get(opts, :instance_registry, @instance_registry),
-         {:ok, instance_opts} <- instance_opts(opts, instance_registry_name),
+         {:ok, server_opts} <-
+           instance_opts(opts, Keyword.get(opts, :instance_registry, @instance_registry)),
          {:ok, agent_ref} <- normalize_agent_ref(agent),
          {:ok, identity} <- external_identity(inbound, opts),
-         :ok <- ensure_core(@subject_registry),
-         # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-         # credo:disable-for-lines:2 Credo.Check.Refactor.Apply
-         {:ok, subject, _link} <-
-           apply(@subject_registry, :resolve, [subject_registry_server, agent_ref, identity]),
+         {:ok, subject} <- resolve_subject(agent_ref, identity, opts),
          :ok <- ensure_core(@instance_registry) do
-      # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-      # credo:disable-for-lines:2 Credo.Check.Refactor.Apply
       @instance_registry
-      |> apply(:ensure_started, [
-        supervisor,
-        agent_ref,
-        subject,
-        instance_opts
-      ])
+      |> apply(:ensure_started, [supervisor, agent_ref, subject, server_opts])
       |> normalize_instance_start()
     end
   end
@@ -87,6 +76,25 @@ defmodule Spectre.Beam.Identity do
 
   def resolve_instance(_supervisor, _agent, inbound, _opts),
     do: {:error, {:invalid_beam_identity_inbound, inbound}}
+
+  defp resolve_subject(agent_ref, identity, opts) do
+    case opts[:resolve_subject] do
+      callback when is_function(callback, 2) ->
+        case callback.(agent_ref, identity) do
+          {:ok, subject} when not is_nil(subject) -> {:ok, subject}
+          {:error, _} = error -> error
+          _ -> {:error, :invalid_beam_subject}
+        end
+
+      nil ->
+        if Keyword.has_key?(opts, :subject_registry),
+          do: {:error, :beam_subject_resolver_required},
+          else: {:error, :unlinked_external_identity}
+
+      _ ->
+        {:error, :invalid_beam_subject_resolver}
+    end
+  end
 
   @spec normalize_agent_ref(module() | map()) :: {:ok, map()} | {:error, term()}
   defp normalize_agent_ref(%{__struct__: @agent_ref} = ref) do
@@ -163,7 +171,11 @@ defmodule Spectre.Beam.Identity do
     case Keyword.get(opts, :instance_opts, []) do
       instance_opts when is_list(instance_opts) ->
         if Keyword.keyword?(instance_opts),
-          do: {:ok, Keyword.put(instance_opts, :registry, instance_registry)},
+          do:
+            {:ok,
+             instance_opts
+             |> Keyword.put(:server_registry, instance_registry)
+             |> Keyword.put_new(:consumer, self())},
           else: {:error, {:invalid_beam_instance_options, instance_opts}}
 
       instance_opts ->

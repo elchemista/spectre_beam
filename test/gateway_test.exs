@@ -1,15 +1,13 @@
-defmodule Spectre.Beam.GatewayTest.Model do
-  @moduledoc false
-
-  def complete(_prompt, _opts), do: {:ok, "unused"}
+defmodule Spectre.Beam.GatewayTest.Callbacks do
+  use Spectre.Server
+  def handle_flow({:chat_flow, :question}, _input, ctx), do: respond(ctx, "answer")
 end
 
 defmodule Spectre.Beam.GatewayTest.Agent do
   @moduledoc false
 
-  use Spectre.Agent, prompt_root: "test/fixtures/prompts"
+  use Spectre.Agent, server: Spectre.Beam.GatewayTest.Callbacks
 
-  model(Spectre.Beam.GatewayTest.Model)
   use Spectre.Beam
 
   beaming do
@@ -17,9 +15,7 @@ defmodule Spectre.Beam.GatewayTest.Agent do
   end
 
   flow :chat_flow do
-    on :question, regex: ~r/question/i do
-      reply(:generic_reply)
-    end
+    on(:question, regex: ~r/question/i)
   end
 end
 
@@ -179,10 +175,62 @@ defmodule Spectre.Beam.GatewayTest do
       assert {:ok, _first} = Adapters.Test.next_delivery(2_000)
       assert {:ok, _second} = Adapters.Test.next_delivery(2_000)
       assert {:ok, _third} = Adapters.Test.next_delivery(2_000)
+      for _ <- 1..3, do: assert_receive(%Event{type: :status, payload: %{status: :idle}}, 2_000)
 
       assert {:ok, status} = Conversation.status(ref)
       assert status.turns == 3
       assert status.status == :idle
+    end
+
+    test "routes one authenticated subject across chats and rechecks each message" do
+      supervisor = start_supervised!({DynamicSupervisor, strategy: :one_for_one})
+
+      authorized = Spectre.Run.Value.token("external-identity", {:beam, :test, :chat, "subject"})
+
+      resolver = fn
+        _, %{id: ^authorized} -> {:ok, "linked-subject"}
+        _, _ -> {:error, :unlinked_external_identity}
+      end
+
+      gateway =
+        start_gateway(
+          agent: Spectre.Beam.GatewayTest.Agent,
+          supervisor: supervisor,
+          turn_opts: [resolve_subject: resolver],
+          scope: :instance
+        )
+
+      for chat <- ["first", "second"] do
+        {:ok, _} =
+          Gateway.ingest(gateway, :chat, %{
+            text: "question",
+            conversation_id: chat,
+            message_id: "m-" <> chat,
+            sender: "subject",
+            authenticated?: true
+          })
+
+        assert {:ok, outgoing} = Adapters.Test.next_delivery(2_000)
+        assert outgoing.conversation_id == chat
+        assert outgoing.reply_to == "m-" <> chat
+      end
+
+      assert DynamicSupervisor.count_children(supervisor).active == 1
+      ref = subscribe(gateway, "chat:second")
+
+      assert {:ok, ^ref} =
+               Gateway.ingest(gateway, :chat, %{
+                 text: "question",
+                 conversation_id: "second",
+                 message_id: "unverified",
+                 sender: "subject",
+                 authenticated?: false
+               })
+
+      assert_receive %Event{
+        type: :error,
+        payload: %{reason: :beam_external_identity_not_authenticated}
+      }
     end
 
     test "coalesces a burst into one turn" do

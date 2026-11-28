@@ -653,14 +653,8 @@ output:
     proof_ref: provider_signature_id
   )
 
-{:ok, _link} =
-  Spectre.Subject.Registry.bind(
-    Spectre.Subject.Registry,
-    MyApp.Agent,
-    Spectre.Subject.new(account.id),
-    external_identity,
-    proof: verified_enrollment_id
-  )
+# The host persists a verified link between this opaque identity and its subject.
+:ok = MyApp.ChannelLinks.bind(MyApp.Agent, external_identity.id, account.id)
 
 {:ok, exchange} =
   Spectre.Beam.handle_instance(
@@ -668,6 +662,9 @@ output:
     MyApp.Agent,
     :telegram,
     raw_update,
+    resolve_subject: fn agent_ref, identity ->
+      MyApp.ChannelLinks.fetch_subject(agent_ref, identity.id)
+    end,
     adapter_opts: [client: telegram_session, authenticated?: verified?]
   )
 ```

@@ -21,13 +21,8 @@ defmodule Spectre.Beam.Runtime do
 
   @spectre :"Elixir.Spectre"
   @agent_ref :"Elixir.Spectre.AgentRef"
-  @identity :"Elixir.Spectre.Identity"
-  @instance :"Elixir.Spectre.Instance"
+  @server :"Elixir.Spectre.Server"
   @journal :"Elixir.Spectre.Journal"
-  @result :"Elixir.Spectre.Result"
-  @run_ref :"Elixir.Spectre.Run.Ref"
-  @session :"Elixir.Spectre.Session"
-  @turn :"Elixir.Spectre.Turn"
   @input :"Elixir.Spectre.Input"
 
   @spec decode(Config.t() | module(), term(), term(), keyword()) ::
@@ -82,7 +77,7 @@ defmodule Spectre.Beam.Runtime do
   end
 
   @doc """
-  Runs one Spectre turn against an agent module, a Session, or an Instance.
+  Submits input to an AgentServer and returns its accepted interaction ID.
 
   Late-bound like every other core call, so a gateway that runs without
   Spectre installed gets a stable `{:error, :spectre_not_available}` instead of
@@ -90,8 +85,48 @@ defmodule Spectre.Beam.Runtime do
   """
   @spec turn(term(), term(), keyword()) :: {:ok, map()} | {:error, term()}
   def turn(target, input, opts \\ []) when is_list(opts) do
-    core_call(@spectre, :turn, [target, input, opts])
+    with {:ok, server} <- server_target(target, input, opts),
+         {:ok, id} <-
+           core_call(@server, :input, [
+             server,
+             input,
+             Keyword.take(opts, [:pending, :activity, :skill])
+           ]) do
+      {:ok, %{interaction: id, status: :accepted}}
+    end
   end
+
+  defp server_target(agent, input, opts) when is_atom(agent) do
+    if Code.ensure_loaded?(agent) and function_exported?(agent, :__spectre_server__, 0) do
+      %{source: source} = apply(@input, :new, [input])
+      options = Keyword.get(opts, :server_opts, [])
+      conversation = (source && source.conversation_id) || opts[:conversation_id]
+
+      subject =
+        options[:subject] ||
+          if conversation do
+            apply(:"Elixir.Spectre.Run.Value", :token, [
+              "beam-conversation",
+              {source && source.mount, conversation}
+            ])
+          end
+
+      if subject do
+        options =
+          options
+          |> Keyword.merge(agent: agent, subject: subject)
+          |> Keyword.put_new(:consumer, self())
+
+        core_call(@spectre, :summon, [options])
+      else
+        {:error, :beam_conversation_required}
+      end
+    else
+      {:ok, agent}
+    end
+  end
+
+  defp server_target(server, _input, _opts), do: {:ok, server}
 
   @doc "Returns true when Spectre core is loaded in this runtime."
   @spec spectre_available?() :: boolean()
@@ -104,7 +139,7 @@ defmodule Spectre.Beam.Runtime do
 
     attrs = %{
       text: content.text || "",
-      raw: inbound,
+      raw: nil,
       meta: %{},
       source: %{
         kind: :beam,
@@ -134,7 +169,7 @@ defmodule Spectre.Beam.Runtime do
   def reply(agent, inbound, turn, opts \\ [])
 
   def reply(agent, %Inbound{} = inbound, turn, opts)
-      when is_atom(agent) and is_map(turn) and is_list(opts) do
+      when is_atom(agent) and is_list(opts) do
     case observable_reply(turn, inbound) do
       {:ok, output, idempotency_key} ->
         deliver_reply(agent, inbound, output, idempotency_key, opts)
@@ -158,42 +193,29 @@ defmodule Spectre.Beam.Runtime do
   Returns `:none` when the Turn produced nothing an external channel should
   see — a silent decision, a pending policy, an internal-only result.
   """
-  @spec observable_reply(map(), Inbound.t()) ::
+  @spec observable_reply(term(), Inbound.t()) ::
           {:ok, String.t(), String.t()} | :none | {:error, term()}
-  def observable_reply(turn, %Inbound{} = inbound) when is_map(turn) do
-    cond do
-      core_struct?(turn, @turn) -> turn_reply(turn, inbound)
-      core_struct?(turn, @result) -> {:error, :beam_turn_boundary_required}
-      true -> {:error, {:invalid_beam_turn, turn}}
-    end
+  def observable_reply({:response, id, text, opts}, %Inbound{} = inbound)
+      when is_binary(id) and is_list(opts) do
+    message = opts[:message_id] || inbound.message_id
+
+    key =
+      :crypto.hash(:sha256, :erlang.term_to_binary({id, message, text}))
+      |> Base.encode16(case: :lower)
+
+    observable_reply(
+      %{interaction: id, output: text, message_id: opts[:message_id] || key},
+      inbound
+    )
   end
 
-  def observable_reply(turn, _inbound), do: {:error, {:invalid_beam_turn, turn}}
+  def observable_reply(%{status: :accepted}, %Inbound{}), do: :none
 
-  @spec turn_reply(map(), Inbound.t()) :: {:ok, String.t(), String.t()} | :none
-  defp turn_reply(turn, inbound) do
-    case Map.get(turn, :observable) do
-      {:reply, output, ref} when is_binary(output) and is_map(ref) ->
-        if core_struct?(ref, @run_ref), do: {:ok, output, reply_key(ref)}, else: :none
+  def observable_reply(%{interaction: id, output: output, message_id: message}, %Inbound{})
+      when is_binary(id) and is_binary(output) and is_binary(message),
+      do: {:ok, output, "beam-reply:" <> message}
 
-      nil ->
-        legacy_observable(Map.get(turn, :decision), inbound)
-
-      _other ->
-        :none
-    end
-  end
-
-  @spec legacy_observable(term(), Inbound.t()) :: {:ok, String.t(), String.t()} | :none
-  defp legacy_observable({:reply, result}, inbound) when is_map(result) do
-    text = Map.get(result, :reply_text)
-
-    if is_binary(text) and core_struct?(result, @result) and visible_reply?(result),
-      do: {:ok, text, legacy_reply_key(result, inbound)},
-      else: :none
-  end
-
-  defp legacy_observable(_decision, _inbound), do: :none
+  def observable_reply(value, _inbound), do: {:error, {:invalid_beam_turn, value}}
 
   @spec handle(module() | GenServer.server(), term(), term(), keyword()) ::
           {:ok, Exchange.t()} | :ignore | {:error, term()}
@@ -365,33 +387,15 @@ defmodule Spectre.Beam.Runtime do
       |> Keyword.put(:conversation_id, Inbound.conversation_key(inbound))
       |> Keyword.delete(:adapter_opts)
 
-    case core_call(@spectre, :turn, [agent_or_session, input, turn_opts]) do
+    case turn(agent_or_session, input, turn_opts) do
       {:ok, turn} when is_map(turn) ->
-        persist_turn(turn, agent, endpoint, inbound, input, opts, store, key)
+        complete_turn_claim(turn, agent, endpoint, inbound, input, opts, store, key)
 
       {:error, reason} ->
         release_with_error(store, key, reason)
 
       other ->
         release_with_error(store, key, {:invalid_spectre_turn_reply, other})
-    end
-  end
-
-  @spec persist_turn(
-          map(),
-          module(),
-          Endpoint.t(),
-          Inbound.t(),
-          term(),
-          keyword(),
-          {module(), keyword()},
-          term()
-        ) :: {:ok, Exchange.t()} | {:error, term()}
-  defp persist_turn(turn, agent, endpoint, inbound, input, opts, store, key) do
-    if core_struct?(turn, @turn) do
-      complete_turn_claim(turn, agent, endpoint, inbound, input, opts, store, key)
-    else
-      release_with_error(store, key, {:invalid_spectre_turn, turn})
     end
   end
 
@@ -425,6 +429,7 @@ defmodule Spectre.Beam.Runtime do
       :authenticated_at,
       :proof_ref,
       :identity_metadata,
+      :resolve_subject,
       :subject_registry,
       :instance_registry,
       :instance_opts
@@ -702,12 +707,9 @@ defmodule Spectre.Beam.Runtime do
 
   @spec session_agent(GenServer.server()) :: {:ok, module()} | {:error, term()}
   defp session_agent(session) do
-    if Code.ensure_loaded?(@session) and function_exported?(@session, :agent, 1) do
-      # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-      # credo:disable-for-next-line Credo.Check.Refactor.Apply
-      {:ok, apply(@session, :agent, [session])}
-    else
-      {:error, {:invalid_spectre_session, session}}
+    case core_call(@server, :identity, [session]) do
+      %{agent: agent} -> {:ok, agent}
+      error -> error
     end
   rescue
     _exception -> {:error, {:invalid_spectre_session, session}}
@@ -728,8 +730,8 @@ defmodule Spectre.Beam.Runtime do
 
   @spec instance_key(pid()) :: {:ok, term()} | {:error, term()}
   defp instance_key(instance) do
-    case core_call(@instance, :ref, [instance]) do
-      ref when is_map(ref) -> {:ok, Map.fetch!(ref, :key)}
+    case core_call(@server, :identity, [instance]) do
+      %{ref: %{key: key}} -> {:ok, key}
       {:error, _reason} = error -> error
       other -> {:error, {:invalid_spectre_instance_ref, other}}
     end
@@ -857,42 +859,6 @@ defmodule Spectre.Beam.Runtime do
     end
   end
 
-  @spec reply_key(map()) :: String.t()
-  # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-  # credo:disable-for-next-line Credo.Check.Refactor.Apply
-  defp reply_key(ref), do: "beam-reply:" <> apply(@run_ref, :token, [ref])
-
-  @spec legacy_reply_key(map(), Inbound.t()) :: String.t()
-  defp legacy_reply_key(result, inbound) do
-    turn_id = get_in(result, [Access.key(:metadata, %{}), :runtime_identity, :turn_id]) || uuid7()
-
-    digest =
-      :crypto.hash(
-        :sha256,
-        :erlang.term_to_binary({turn_id, inbound.endpoint, inbound.message_id}, [:deterministic])
-      )
-      |> Base.url_encode64(padding: false)
-
-    "beam-legacy-reply:" <> digest
-  end
-
-  @spec visible_reply?(map()) :: boolean()
-  defp visible_reply?(result) do
-    # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-    # credo:disable-for-lines:2 Credo.Check.Refactor.Apply
-    Code.ensure_loaded?(@result) and function_exported?(@result, :visible_reply?, 1) and
-      apply(@result, :visible_reply?, [result])
-  end
-
-  @spec uuid7() :: String.t()
-  defp uuid7 do
-    if Code.ensure_loaded?(@identity) and function_exported?(@identity, :uuid7, 0),
-      # Spectre is intentionally late-bound and absent from Beam's runtime deps.
-      # credo:disable-for-next-line Credo.Check.Refactor.Apply
-      do: apply(@identity, :uuid7, []),
-      else: Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
-  end
-
   @spec store(Endpoint.t(), :inbound | :outbound, keyword()) :: {module(), keyword()}
   defp store(endpoint, kind, opts) do
     endpoint
@@ -984,8 +950,4 @@ defmodule Spectre.Beam.Runtime do
       {:error, :spectre_not_available}
     end
   end
-
-  @spec core_struct?(term(), module()) :: boolean()
-  defp core_struct?(%{__struct__: module}, module), do: true
-  defp core_struct?(_value, _module), do: false
 end

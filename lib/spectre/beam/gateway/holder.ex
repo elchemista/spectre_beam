@@ -40,10 +40,61 @@ defmodule Spectre.Beam.Gateway.Holder do
     ])
   end
 
+  @doc false
+  def subject_turn(spec, agent, inbound, input, opts) do
+    GenServer.call(
+      {:via, Registry, {@registry, {:gateway, spec.name}}},
+      {:subject_turn, agent, inbound, input, opts}
+    )
+  end
+
+  # Responses may already be in our mailbox when input/3 returns. Remember the
+  # caller before yielding. The conversation registers the longer-lived route.
+  @impl GenServer
+  def handle_call({:subject_turn, agent, inbound, input, opts}, {caller, _}, {spec, recent}) do
+    server_opts =
+      opts
+      |> Keyword.get(:instance_opts, [])
+      |> Keyword.merge(consumer: self(), notify_turn_completion: true)
+
+    with {:ok, target} <-
+           Spectre.Beam.Identity.resolve_instance(
+             spec.supervisor,
+             agent,
+             inbound,
+             Keyword.put(opts, :instance_opts, server_opts)
+           ),
+         %{consumer?: true} <- apply(:"Elixir.Spectre.Server", :identity, [target]),
+         {:ok, %{interaction: id} = accepted} <- Spectre.Beam.Runtime.turn(target, input, opts) do
+      key = {target, id}
+
+      {:reply, {:ok, Map.put(accepted, :target, target)},
+       {spec, [{key, caller} | Enum.take(recent, 255)]}}
+    else
+      %{consumer?: false} -> {:reply, {:error, :beam_server_consumer_conflict}, {spec, recent}}
+      {:error, reason} -> {:reply, {:error, reason}, {spec, recent}}
+    end
+  end
+
+  @impl GenServer
+  def handle_info({:"Elixir.Spectre.Server", target, event} = message, {_spec, recent} = state)
+      when is_tuple(event) and tuple_size(event) >= 2 do
+    key = {target, elem(event, 1)}
+
+    case Registry.lookup(@registry, {:interaction, key}) do
+      [{pid, _}] -> send(pid, message)
+      [] -> if route = List.keyfind(recent, key, 0), do: send(elem(route, 1), message)
+    end
+
+    {:noreply, state}
+  end
+
+  def handle_info(_message, state), do: {:noreply, state}
+
   @impl GenServer
   def init(spec) do
     case Registry.register(@registry, {:gateway, spec.name}, spec) do
-      {:ok, _owner} -> {:ok, spec}
+      {:ok, _owner} -> {:ok, {spec, []}}
       {:error, {:already_registered, _pid}} -> {:stop, {:already_started, spec.name}}
     end
   end
