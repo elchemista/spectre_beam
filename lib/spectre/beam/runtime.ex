@@ -90,7 +90,7 @@ defmodule Spectre.Beam.Runtime do
            core_call(@server, :input, [
              server,
              input,
-             Keyword.take(opts, [:pending, :activity, :skill])
+             Keyword.take(opts, [:pending, :activity])
            ]) do
       {:ok, %{interaction: id, status: :accepted}}
     end
