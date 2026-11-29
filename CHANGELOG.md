@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.1 — Unreleased
+## 0.1.2 — 2026-11-29
 
 - Use Spectre 0.5 AgentServers for subject-scoped gateway conversations and
   forward the Activity address with targeted input.

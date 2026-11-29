@@ -47,7 +47,7 @@ defmodule Spectre.Beam.StackContractTest do
     assert {:ok, package} = V1.verify_installable(Spectre.Beam)
 
     assert package.id == :beam
-    assert package.version == "0.1.1"
+    assert package.version == "0.1.2"
     assert package.contract == 1
     assert package.spectre == "~> 0.5.0"
     assert package.dsl == Spectre.Beam

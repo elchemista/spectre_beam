@@ -1,7 +1,7 @@
 defmodule SpectreBeam.MixProject do
   use Mix.Project
 
-  @version "0.1.1"
+  @version "0.1.2"
   @source_url "https://github.com/elchemista/spectre_beam"
 
   def project do
@@ -72,8 +72,8 @@ defmodule SpectreBeam.MixProject do
       licenses: ["Apache-2.0"],
       links: %{
         "GitHub" => @source_url,
-        "Documentation" => "#{@source_url}/blob/main/docs/PUBLIC_API.md",
-        "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
+        "Documentation" => "#{@source_url}/blob/#{@version}/docs/PUBLIC_API.md",
+        "Changelog" => "#{@source_url}/blob/#{@version}/CHANGELOG.md"
       },
       files: ~w(lib docs mix.exs .formatter.exs README.md CHANGELOG.md LICENSE)
     ]

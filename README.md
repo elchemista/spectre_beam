@@ -24,7 +24,7 @@ Add the packages to your application:
 defp deps do
   [
     {:spectre, "~> 0.5.0"},
-    {:spectre_beam, github: "elchemista/spectre_beam", branch: "main"}
+    {:spectre_beam, github: "elchemista/spectre_beam", tag: "0.1.2"}
   ]
 end
 ```

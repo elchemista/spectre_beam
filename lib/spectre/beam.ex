@@ -27,7 +27,7 @@ defmodule Spectre.Beam do
   alias Spectre.Beam.Receipt
   alias Spectre.Beam.Runtime
 
-  @version "0.1.1"
+  @version "0.1.2"
   @spectre_extension :"Elixir.Spectre.Extension"
 
   @doc "Declares AgentServer helpers through the Stack installation contract."
