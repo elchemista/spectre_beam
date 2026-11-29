@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1 — Unreleased
+
+- Use Spectre 0.5 AgentServers for subject-scoped gateway conversations and
+  forward the Activity address with targeted input.
+- Verify the published Spectre 0.5 dependency and the AgentServer integration.
+
 ## 0.1.0 — 2026-11-17
 
 - Exercise the existing 0.4 branch in CI against explicit compatible source checkouts; refresh obsolete dependency locks.

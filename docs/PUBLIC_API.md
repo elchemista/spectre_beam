@@ -6,7 +6,7 @@ The channel contracts below remain available. Gateway/Chat/Turn/Instance section
 
 This manifest describes the supported `spectre_beam` `0.1.0` surface. Beam has
 no runtime Mix dependency on Spectre. Its Spectre-facing callbacks are
-nevertheless public and are tested against the Spectre 0.4 API through a
+nevertheless public and are tested against the Spectre 0.5 API through a
 test-only dependency.
 
 Default arguments expand into every callable arity. Documented types and
@@ -144,7 +144,7 @@ it is absent the socket falls back to ETF, which only Elixir clients read.
 
 ## Compatibility boundary
 
-The `spectre: "~> 0.4.0"` value returned by `Spectre.Beam.manifest/0` is Stack
+The `spectre: "~> 0.5.0"` value returned by `Spectre.Beam.manifest/0` is Stack
 compatibility metadata. It does not create a Mix dependency. Applications that
 use the integrated AgentServer path must include matching Spectre and Beam Git
 branches as shown in the README; callers using only `new/2`, `decode/4`, and `deliver/4` do not

@@ -1,15 +1,16 @@
-defmodule Spectre.Beam.SocketTest.Model do
+defmodule Spectre.Beam.SocketTest.Server do
   @moduledoc false
 
-  def complete(_prompt, _opts), do: {:ok, "unused"}
+  use Spectre.Server
+
+  def handle_flow({_flow, :question}, _input, ctx), do: respond(ctx, "generic reply")
 end
 
 defmodule Spectre.Beam.SocketTest.Agent do
   @moduledoc false
 
-  use Spectre.Agent, prompt_root: "test/fixtures/prompts"
+  use Spectre.Agent, server: Spectre.Beam.SocketTest.Server
 
-  model(Spectre.Beam.SocketTest.Model)
   use Spectre.Beam
 
   beaming do
@@ -17,9 +18,7 @@ defmodule Spectre.Beam.SocketTest.Agent do
   end
 
   flow :console_flow do
-    on :question, regex: ~r/question/i do
-      reply(:generic_reply)
-    end
+    on(:question, regex: ~r/question/i)
   end
 end
 

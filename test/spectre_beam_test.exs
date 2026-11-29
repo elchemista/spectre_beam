@@ -17,24 +17,21 @@ defmodule Spectre.Beam.StackContractTest.Stack do
   end
 end
 
+defmodule Spectre.Beam.StackContractTest.Server do
+  use Spectre.Server
+  def handle_flow({:telegram_only, :hello}, _input, ctx), do: respond(ctx, "telegram")
+end
+
 defmodule Spectre.Beam.StackContractTest.Agent do
   @moduledoc false
 
-  use Spectre.Agent, stack: Spectre.Beam.StackContractTest.Stack
+  use Spectre.Agent,
+    stack: Spectre.Beam.StackContractTest.Stack,
+    server: Spectre.Beam.StackContractTest.Server
 
   flow :telegram_only, beam: :telegram do
-    on :hello, regex: ~r/^hello$/ do
-      run(:telegram_reply)
-    end
+    on(:hello, regex: ~r/^hello$/)
   end
-
-  flow :notify do
-    on :notify, regex: ~r/^notify$/ do
-      beam(:owner, via: :telegram, text: "ready")
-    end
-  end
-
-  def telegram_reply(_input, _context), do: "telegram"
 end
 
 defmodule Spectre.Beam.StackContractTest do
@@ -50,9 +47,9 @@ defmodule Spectre.Beam.StackContractTest do
     assert {:ok, package} = V1.verify_installable(Spectre.Beam)
 
     assert package.id == :beam
-    assert package.version == "0.1.0"
+    assert package.version == "0.1.1"
     assert package.contract == 1
-    assert package.spectre == "~> 0.4.0"
+    assert package.spectre == "~> 0.5.0"
     assert package.dsl == Spectre.Beam
     assert package.provides == [{:service, :beam}]
     assert package.operations == []
@@ -81,7 +78,7 @@ defmodule Spectre.Beam.StackContractTest do
           opts
 
         _unset ->
-          assert {:spectre, "~> 0.4.0", opts} = dependency
+          assert {:spectre, "~> 0.5.0", opts} = dependency
           refute Keyword.has_key?(opts, :path)
           opts
       end
@@ -107,25 +104,16 @@ defmodule Spectre.Beam.StackContractTest do
              Spectre.Stack.installation(Agent, :beam) |> elem(1) |> Map.fetch!(:config)
   end
 
-  test "Stack-only Beam source constraints and handler forms are executable" do
+  test "Stack-only Beam source constraints route in an AgentServer" do
     input =
       Spectre.Input.new(%{
         text: "hello",
         source: %{kind: :beam, mount: :telegram}
       })
 
-    assert {:ok, inbound} = Spectre.ask(Agent, input)
-    assert inbound.route.flow == :telegram_only
-    assert inbound.reply_text == "telegram"
-
-    assert {:ok, outbound} = Spectre.ask(Agent, "notify")
-
-    assert [%Spectre.Effect{kind: :action, status: :pending} = effect] =
-             outbound.effects
-
-    assert Spectre.Effect.via(effect) == {:beam, :telegram}
-    assert effect.name == :send_text
-    assert effect.args == %{text: "ready", to: :owner}
+    server = start_supervised!({Spectre.Server, agent: Agent, consumer: self()})
+    assert {:ok, interaction} = Spectre.Server.input(server, input)
+    assert_receive {Spectre.Server, ^server, {:response, ^interaction, "telegram", _}}, 1_000
   end
 
   test "compiles ordered channel declarations inside a real Stack" do

@@ -1,7 +1,7 @@
 defmodule SpectreBeam.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.1.1"
   @source_url "https://github.com/elchemista/spectre_beam"
 
   def project do
@@ -46,7 +46,7 @@ defmodule SpectreBeam.MixProject do
         {:spectre, path: Path.expand(path, __DIR__), only: :test, override: true}
 
       _unset ->
-        {:spectre, "~> 0.4.0", only: :test}
+        {:spectre, "~> 0.5.0", only: :test}
     end
   end
 
@@ -72,8 +72,8 @@ defmodule SpectreBeam.MixProject do
       licenses: ["Apache-2.0"],
       links: %{
         "GitHub" => @source_url,
-        "Documentation" => "https://hexdocs.pm/spectre_beam/#{@version}",
-        "Changelog" => "#{@source_url}/blob/#{@version}/CHANGELOG.md"
+        "Documentation" => "#{@source_url}/blob/main/docs/PUBLIC_API.md",
+        "Changelog" => "#{@source_url}/blob/main/CHANGELOG.md"
       },
       files: ~w(lib docs mix.exs .formatter.exs README.md CHANGELOG.md LICENSE)
     ]

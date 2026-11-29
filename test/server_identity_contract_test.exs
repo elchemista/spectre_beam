@@ -1,4 +1,4 @@
-defmodule Spectre.Beam.InstanceIdentityContractTest.Adapter do
+defmodule Spectre.Beam.ServerIdentityContractTest.Adapter do
   @behaviour Spectre.Beam.Channel
 
   alias Spectre.Beam.Content
@@ -27,19 +27,24 @@ defmodule Spectre.Beam.InstanceIdentityContractTest.Adapter do
   def deliver(outbound, _opts), do: {:ok, Receipt.accepted(outbound)}
 end
 
-defmodule Spectre.Beam.InstanceIdentityContractTest.Agent do
-  use Spectre.Agent
+defmodule Spectre.Beam.ServerIdentityContractTest.Server do
+  use Spectre.Server
+  def handle_flow({:linked_reply, :hello}, _input, ctx), do: respond(ctx, "linked")
+end
+
+defmodule Spectre.Beam.ServerIdentityContractTest.Agent do
+  use Spectre.Agent, server: Spectre.Beam.ServerIdentityContractTest.Server
   use Spectre.Beam
 
   beaming do
     channel(:telegram,
       type: :telegram,
-      adapter: Spectre.Beam.InstanceIdentityContractTest.Adapter
+      adapter: Spectre.Beam.ServerIdentityContractTest.Adapter
     )
 
     channel(:whatsapp,
       type: :whatsapp,
-      adapter: Spectre.Beam.InstanceIdentityContractTest.Adapter
+      adapter: Spectre.Beam.ServerIdentityContractTest.Adapter
     )
 
     channel(:telegram_builtin,
@@ -49,36 +54,31 @@ defmodule Spectre.Beam.InstanceIdentityContractTest.Agent do
   end
 
   flow :linked_reply, beam: [:telegram, :whatsapp] do
-    on :hello, regex: ~r/^hello$/ do
-      run(:linked_reply)
-    end
+    on(:hello, regex: ~r/^hello$/)
   end
-
-  def linked_reply(_input, _context), do: "linked"
 end
 
-defmodule Spectre.Beam.InstanceIdentityContractTest do
+defmodule Spectre.Beam.ServerIdentityContractTest do
   use ExUnit.Case, async: false
 
-  alias Spectre.Beam.InstanceIdentityContractTest.Agent
+  alias Spectre.Beam.ServerIdentityContractTest.Agent
   alias Spectre.Beam.Store
-  alias Spectre.Instance
+  alias Spectre.Server
   alias Spectre.Subject
-  alias Spectre.Subject.Registry, as: SubjectRegistry
 
-  @subject_registry __MODULE__.SubjectRegistry
-  @instance_supervisor __MODULE__.InstanceSupervisor
+  @server_registry __MODULE__.Registry
+  @server_supervisor __MODULE__.Supervisor
 
   setup do
     :ok = Store.reset()
 
-    start_supervised!({SubjectRegistry, name: @subject_registry})
-    start_supervised!({Spectre.Supervisor, name: @instance_supervisor})
+    start_supervised!({Registry, keys: :unique, name: @server_registry})
+    start_supervised!({DynamicSupervisor, name: @server_supervisor, strategy: :one_for_one})
 
     :ok
   end
 
-  test "two explicitly linked channel identities resolve to one Subject Instance" do
+  test "two explicitly linked channel identities resolve to one subject-scoped AgentServer" do
     subject = Subject.new("account-42")
     telegram = inbound(:telegram, "telegram-user", "telegram-chat")
     whatsapp = inbound(:whatsapp, "whatsapp-user", "whatsapp-chat")
@@ -96,8 +96,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              )
 
     assert {:ok, _telegram_link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                subject,
                telegram_identity,
@@ -105,8 +104,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              )
 
     assert {:ok, _whatsapp_link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                subject,
                whatsapp_identity,
@@ -115,7 +113,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, telegram_instance} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                telegram,
                identity_opts()
@@ -123,24 +121,23 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, whatsapp_instance} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                whatsapp,
                identity_opts()
              )
 
     assert telegram_instance == whatsapp_instance
-    assert Instance.ref(telegram_instance).subject == subject
+    assert Server.identity(telegram_instance).ref.subject == subject
   end
 
-  test "handle_instance reaches the normal Turn boundary through the linked Instance" do
+  test "handle_instance enqueues input through the linked AgentServer" do
     event = event(:telegram, "linked-user", "linked-chat", "message-1")
     assert {:ok, decoded} = Spectre.Beam.decode(Agent, :telegram, event)
     assert {:ok, identity} = Spectre.Beam.external_identity(decoded, authenticated_at: 10)
 
     assert {:ok, _link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                Subject.new("linked-account"),
                identity,
@@ -149,15 +146,17 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, exchange} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram,
                event,
                identity_opts()
              )
 
-    assert {:reply, "linked", _ref} = exchange.turn.observable
-    assert exchange.receipt.status == :accepted
+    assert %{interaction: interaction, status: :accepted} = exchange.turn
+    assert {:ok, server} = Server.Registry.lookup(Agent, "linked-account", @server_registry)
+    assert_receive {Server, ^server, {:response, ^interaction, "linked", _}}, 1_000
+    assert exchange.receipt == nil
   end
 
   test "same sender and conversation never create continuity without an explicit link" do
@@ -169,8 +168,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              Spectre.Beam.external_identity(telegram, authenticated_at: 20)
 
     assert {:ok, _link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                subject,
                telegram_identity,
@@ -179,7 +177,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, _instance} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                telegram,
                identity_opts()
@@ -187,7 +185,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:error, :unlinked_external_identity} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                whatsapp,
                identity_opts()
@@ -202,7 +200,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:error, :beam_external_identity_not_authenticated} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                inbound,
                identity_opts()
@@ -242,46 +240,61 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:error, {:invalid_beam_instance_options, %{}}} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                inbound,
                Keyword.put(identity_opts(), :instance_opts, %{})
              )
 
     assert {:error, {:invalid_beam_identity_options, %{}}} =
-             Spectre.Beam.resolve_instance(@instance_supervisor, Agent, inbound, %{})
+             Spectre.Beam.resolve_instance(@server_supervisor, Agent, inbound, %{})
 
     assert {:error, {:invalid_beam_identity_inbound, :invalid}} =
              Spectre.Beam.external_identity(:invalid)
 
     assert {:error, {:invalid_beam_identity_inbound, :invalid}} =
-             Spectre.Beam.resolve_instance(@instance_supervisor, Agent, :invalid)
+             Spectre.Beam.resolve_instance(@server_supervisor, Agent, :invalid)
 
     assert {:error, {:invalid_beam_instance_options, [:not_a_keyword]}} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                inbound,
                Keyword.put(identity_opts(), :instance_opts, [:not_a_keyword])
              )
 
     assert {:error, {:invalid_beam_agent_ref, 12}} =
-             Spectre.Beam.resolve_instance(@instance_supervisor, 12, inbound, identity_opts())
+             Spectre.Beam.resolve_instance(@server_supervisor, 12, inbound, identity_opts())
 
     at = ~U[2026-08-21 00:00:00Z]
     assert {:ok, identity} = Spectre.Beam.external_identity(inbound, authenticated_at: at)
     assert identity.authenticated_at == DateTime.to_unix(at, :millisecond)
   end
 
+  test "invalid or missing host subject resolution cannot summon an AgentServer" do
+    incoming = inbound(:telegram, "principal", "chat")
+
+    for {options, reason} <- [
+          {[], :unlinked_external_identity},
+          {[subject_registry: @server_registry], :beam_subject_resolver_required},
+          {[resolve_subject: :invalid], :invalid_beam_subject_resolver},
+          {[resolve_subject: fn _, _ -> {:ok, nil} end], :invalid_beam_subject}
+        ] do
+      assert {:error, ^reason} =
+               Spectre.Beam.resolve_instance(@server_supervisor, Agent, incoming, options)
+    end
+
+    assert DynamicSupervisor.which_children(@server_supervisor) == []
+  end
+
   test "portable structured principals resolve through an explicit AgentRef" do
     ref = Spectre.AgentRef.new(Agent)
     incoming = inbound(:telegram, %{account: 42, workspace: "support"}, "structured-chat")
     assert {:ok, identity} = Spectre.Beam.external_identity(incoming, authenticated_at: 100)
-    refute Map.has_key?(Map.from_struct(identity), :principal_id)
+    refute Map.has_key?(identity, :principal_id)
 
     assert {:ok, _link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                ref,
                Subject.new("structured-account"),
                identity,
@@ -289,10 +302,10 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              )
 
     assert {:ok, pid} =
-             Spectre.Beam.resolve_instance(@instance_supervisor, ref, incoming, identity_opts())
+             Spectre.Beam.resolve_instance(@server_supervisor, ref, incoming, identity_opts())
 
-    assert Instance.ref(pid).agent_ref == ref
-    assert Instance.ref(pid).subject == Subject.new("structured-account")
+    assert Server.identity(pid).ref.agent_ref == ref
+    assert Server.identity(pid).ref.subject == Subject.new("structured-account")
   end
 
   test "invalid AgentRefs and non-Agent modules fail before registry lookup" do
@@ -300,11 +313,11 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
     ref = %{Spectre.AgentRef.new(Agent) | id: nil}
 
     assert {:error, {:invalid_agent_ref_id, nil}} =
-             Spectre.Beam.resolve_instance(@instance_supervisor, ref, incoming, identity_opts())
+             Spectre.Beam.resolve_instance(@server_supervisor, ref, incoming, identity_opts())
 
     assert {:error, {:invalid_beam_agent_ref, message}} =
              Spectre.Beam.resolve_instance(
-               @instance_supervisor,
+               @server_supervisor,
                String,
                incoming,
                identity_opts()
@@ -329,8 +342,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
     assert {:ok, identity} = Spectre.Beam.external_identity(authenticated, authenticated_at: 30)
 
     assert {:ok, _link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                Subject.new("protected-account"),
                identity,
@@ -344,7 +356,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:error, :beam_external_identity_not_authenticated} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram,
                spoofed_event,
@@ -366,7 +378,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:error, :beam_external_identity_not_authenticated} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram_builtin,
                raw_event,
@@ -374,7 +386,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              )
   end
 
-  test "inbound deduplication is isolated by Agent Instance" do
+  test "inbound deduplication is isolated by subject-scoped AgentServer" do
     first_event = event(:telegram, "first-user", "first-chat", "provider-shared-id")
     second_event = event(:telegram, "second-user", "second-chat", "provider-shared-id")
 
@@ -388,8 +400,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              Spectre.Beam.external_identity(second_inbound, authenticated_at: 41)
 
     assert {:ok, _first_link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                Subject.new("first-account"),
                first_identity,
@@ -397,8 +408,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
              )
 
     assert {:ok, _second_link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                Subject.new("second-account"),
                second_identity,
@@ -407,7 +417,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, first_exchange} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram,
                first_event,
@@ -416,7 +426,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, second_exchange} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram,
                second_event,
@@ -429,7 +439,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
     refute second_exchange.duplicate?
   end
 
-  test "inbound deduplication is isolated by conversation within one Instance" do
+  test "inbound deduplication is isolated by conversation within one AgentServer" do
     first_event = event(:telegram, "shared-user", "direct-chat", "chat-scoped-id")
     second_event = event(:telegram, "shared-user", "group-chat", "chat-scoped-id")
 
@@ -437,8 +447,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
     assert {:ok, identity} = Spectre.Beam.external_identity(inbound, authenticated_at: 50)
 
     assert {:ok, _link} =
-             SubjectRegistry.bind(
-               @subject_registry,
+             bind(
                Agent,
                Subject.new("shared-account"),
                identity,
@@ -447,7 +456,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, first_exchange} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram,
                first_event,
@@ -456,7 +465,7 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
 
     assert {:ok, second_exchange} =
              Spectre.Beam.handle_instance(
-               @instance_supervisor,
+               @server_supervisor,
                Agent,
                :telegram,
                second_event,
@@ -485,10 +494,26 @@ defmodule Spectre.Beam.InstanceIdentityContractTest do
     }
   end
 
+  defp bind(agent, subject, identity, proof: _proof) do
+    key = {Spectre.AgentRef.key(Spectre.AgentRef.new(agent)), identity.id}
+    Process.put(key, subject)
+    {:ok, subject}
+  end
+
+  defp resolve_subject(agent_ref, identity) do
+    key = {Spectre.AgentRef.key(agent_ref), identity.id}
+
+    case Process.get(key) do
+      nil -> {:error, :unlinked_external_identity}
+      subject -> {:ok, subject}
+    end
+  end
+
   defp identity_opts do
     [
       authenticated_at: 100,
-      subject_registry: @subject_registry
+      instance_registry: @server_registry,
+      resolve_subject: &resolve_subject/2
     ]
   end
 end

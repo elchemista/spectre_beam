@@ -389,7 +389,6 @@ defmodule Spectre.Beam.BoundaryContractTest do
   alias Spectre.Context
   alias Spectre.Input
   alias Spectre.State
-  alias Spectre.Turn
 
   setup do
     :ok = Store.reset()
@@ -1524,19 +1523,9 @@ defmodule Spectre.Beam.BoundaryContractTest do
         authenticated?: true
       )
 
-    assert Spectre.Beam.reply(Agent, inbound, %Turn{}, []) == {:ok, nil}
+    assert Spectre.Beam.reply(Agent, inbound, %{status: :accepted}, []) == {:ok, nil}
 
-    hidden = %Spectre.Result{
-      state: %State{},
-      reply_text: nil,
-      metadata: %{}
-    }
-
-    assert Spectre.Beam.reply(
-             Agent,
-             inbound,
-             %Turn{observable: nil, decision: {:reply, hidden}},
-             []
-           ) == {:ok, nil}
+    assert {:error, {:invalid_beam_turn, :unexpected}} =
+             Spectre.Beam.reply(Agent, inbound, :unexpected, [])
   end
 end

@@ -3,7 +3,7 @@ defmodule Spectre.Beam do
   External channels and delivery boundaries for Spectre applications.
 
   Beam normalizes inbound messages, mounts channel adapters and supplies delivery
-  idempotency. In Spectre 0.4, install Beam in a Stack, select that Stack in the
+  idempotency. In Spectre 0.5, install Beam in a Stack, select that Stack in the
   Agent and use `use Spectre.Server, tools: MyApp.AI` in its Server. This generates
   the private `beam(ctx, operation, opts)` helper; it is not an import from this
   module. `enqueue/3` submits decoded inbound messages to an existing Server.
@@ -27,7 +27,7 @@ defmodule Spectre.Beam do
   alias Spectre.Beam.Receipt
   alias Spectre.Beam.Runtime
 
-  @version "0.1.0"
+  @version "0.1.1"
   @spectre_extension :"Elixir.Spectre.Extension"
 
   @doc "Declares AgentServer helpers through the Stack installation contract."
@@ -58,7 +58,7 @@ defmodule Spectre.Beam do
       module: __MODULE__,
       version: @version,
       contract: 1,
-      spectre: "~> 0.4.0",
+      spectre: "~> 0.5.0",
       provides: [{:service, :beam}],
       agent_extensions: [Spectre.Beam.Extension],
       dsl: __MODULE__

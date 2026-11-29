@@ -1,15 +1,16 @@
-defmodule Spectre.Beam.ConsoleTest.Model do
+defmodule Spectre.Beam.ConsoleTest.Server do
   @moduledoc false
 
-  def complete(_prompt, _opts), do: {:ok, "unused"}
+  use Spectre.Server
+
+  def handle_flow({_flow, :question}, _input, ctx), do: respond(ctx, "generic reply")
 end
 
 defmodule Spectre.Beam.ConsoleTest.Agent do
   @moduledoc false
 
-  use Spectre.Agent, prompt_root: "test/fixtures/prompts"
+  use Spectre.Agent, server: Spectre.Beam.ConsoleTest.Server
 
-  model(Spectre.Beam.ConsoleTest.Model)
   use Spectre.Beam
 
   beaming do
@@ -17,9 +18,7 @@ defmodule Spectre.Beam.ConsoleTest.Agent do
   end
 
   flow :console_flow do
-    on :question, regex: ~r/question/i do
-      reply(:generic_reply)
-    end
+    on(:question, regex: ~r/question/i)
   end
 end
 
@@ -170,7 +169,12 @@ defmodule Spectre.Beam.ConsoleTest do
       assert is_binary(reply)
 
       ref = BeamIEx.current()
+      assert :ok = Chat.subscribe(ref)
       assert {:ok, ^ref} = BeamIEx.push(ref, "notice")
+
+      assert_receive %Spectre.Beam.Event{type: :status, ref: ^ref, payload: %{status: :idle}},
+                     1_000
+
       assert {:ok, %{status: :idle}} = BeamIEx.status()
       assert :ok = BeamIEx.cancel()
 

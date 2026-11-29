@@ -5,7 +5,7 @@ conversation and endpoint identity, runs boundary pipelines, and delivers messag
 with idempotency receipts. It can also be used directly as an Elixir channel layer;
 Beam deliberately has no runtime Mix dependency on Spectre.
 
-With Spectre 0.4, the Stack installs channel capabilities, the Agent declares
+With Spectre 0.5, the Stack installs channel capabilities, the Agent declares
 routes, and a separate AgentServer owns conversation callbacks. Beam supplies
 transport operations; the Server and GAM own consequential agent actions.
 
@@ -23,8 +23,8 @@ Add the packages to your application:
 ```elixir
 defp deps do
   [
-    {:spectre, "~> 0.4.0"},
-    {:spectre_beam, "~> 0.1.0"}
+    {:spectre, "~> 0.5.0"},
+    {:spectre_beam, github: "elchemista/spectre_beam", branch: "main"}
   ]
 end
 ```
@@ -102,15 +102,15 @@ the caller owns authorization, execution and recovery.
 - [Migration from the 0.3 integration](docs/MIGRATING_TO_0_4.md)
 - [Standalone and retained runtime reference](docs/CHANNELS_AND_LEGACY_RUNTIME.md)
 - [Public API](docs/PUBLIC_API.md) and [changelog](CHANGELOG.md)
-- [Governed Act Model](https://spectre.guide/en/governed-act-model) and [core tool lifecycle](https://github.com/elchemista/spectre/blob/0.4.0/docs/STACK_TOOLS.md)
+- [Governed Act Model](https://spectre.guide/en/governed-act-model) and [core tool lifecycle](https://github.com/elchemista/spectre/blob/0.5.0/docs/STACK_TOOLS.md)
 
 ## Runtime and examples
 
-The generated `beam` helper also works in [Skill Server callbacks](https://github.com/elchemista/spectre/blob/0.4.0/docs/SKILLS.md).
-Skills share the root's GAM Domain; enable governed operations on the root and
+The generated `beam` helper also works in [Activity callbacks](https://github.com/elchemista/spectre/blob/0.5.0/docs/ACTIVITY_MOUNTS.md).
+Mounted Activities share the root's GAM Domain; enable governed operations on the root and
 allow them in the mount's `governed:` references. The
-[core tool guide](https://github.com/elchemista/spectre/blob/0.4.0/docs/STACK_TOOLS.md) covers scheduling and recovery;
-[Managed GAM](https://github.com/elchemista/spectre/blob/0.4.0/docs/MANAGED_GAM.md) covers consent and registered execution.
+[core tool guide](https://github.com/elchemista/spectre/blob/0.5.0/docs/STACK_TOOLS.md) covers scheduling and recovery;
+[Managed GAM](https://github.com/elchemista/spectre/blob/0.5.0/docs/MANAGED_GAM.md) covers consent and registered execution.
 
 See the [LiveView demo](https://github.com/elchemista/demo_spectre) for an application,
 the [Spectre guides](https://spectre.guide) for articles, and the

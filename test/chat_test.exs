@@ -1,15 +1,16 @@
-defmodule Spectre.Beam.ChatTest.Model do
+defmodule Spectre.Beam.ChatTest.Server do
   @moduledoc false
 
-  def complete(_prompt, _opts), do: {:ok, "unused"}
+  use Spectre.Server
+
+  def handle_flow({_flow, :question}, _input, ctx), do: respond(ctx, "generic reply")
 end
 
 defmodule Spectre.Beam.ChatTest.Agent do
   @moduledoc false
 
-  use Spectre.Agent, prompt_root: "test/fixtures/prompts"
+  use Spectre.Agent, server: Spectre.Beam.ChatTest.Server
 
-  model(Spectre.Beam.ChatTest.Model)
   use Spectre.Beam
 
   beaming do
@@ -17,9 +18,7 @@ defmodule Spectre.Beam.ChatTest.Agent do
   end
 
   flow :console_flow do
-    on :question, regex: ~r/question/i do
-      reply(:generic_reply)
-    end
+    on(:question, regex: ~r/question/i)
   end
 end
 
@@ -44,15 +43,12 @@ end
 defmodule Spectre.Beam.ZeroConfigAgent do
   @moduledoc false
 
-  use Spectre.Agent, prompt_root: "test/fixtures/prompts"
+  use Spectre.Agent, server: Spectre.Beam.ChatTest.Server
 
-  model(Spectre.Beam.ChatTest.Model)
   use Spectre.Beam
 
   flow :local_flow do
-    on :question, regex: ~r/question/i do
-      reply(:generic_reply)
-    end
+    on(:question, regex: ~r/question/i)
   end
 end
 
@@ -119,8 +115,10 @@ defmodule Spectre.Beam.ChatTest do
 
   test "history replays from a cursor without gaps", %{gateway: gateway} do
     {:ok, ref} = Chat.open(gateway, "console:four")
+    assert :ok = Chat.subscribe(ref)
 
     {:ok, _reply} = Chat.ask(ref, "question", timeout: 5_000)
+    assert_receive %Event{type: :status, ref: ^ref, payload: %{status: :idle}}, 1_000
     first = Chat.history(ref)
 
     assert length(first) > 1
@@ -130,6 +128,7 @@ defmodule Spectre.Beam.ChatTest do
     assert Chat.history(ref, after: cursor) == []
 
     {:ok, _second} = Chat.ask(ref, "question", timeout: 5_000)
+    assert_receive %Event{type: :status, ref: ^ref, payload: %{status: :idle}}, 1_000
     resumed = Chat.history(ref, after: cursor)
 
     assert resumed != []

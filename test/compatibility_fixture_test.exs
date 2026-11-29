@@ -59,10 +59,7 @@ defmodule Spectre.Beam.CompatibilityFixtureTest do
     Source,
     Result,
     Route,
-    Boundary,
-    Ref,
     State,
-    Turn,
     DateTime,
     Calendar.ISO,
     Spectre.Beam
@@ -87,16 +84,22 @@ defmodule Spectre.Beam.CompatibilityFixtureTest do
                } = inbound,
              input: %Input{} = input,
              turn:
-               %Turn{
+               %{
+                 __struct__: Turn,
                  agent: Spectre.Beam,
                  ref:
-                   %Ref{
+                   %{
+                     __struct__: Ref,
                      run_id: "run-beam-0.1.6",
                      revision: 1,
                      kind: :reply,
                      boundary_id: "reply-beam-0.1.6"
                    } = ref,
-                 boundary: %Boundary{kind: :reply, output: "All systems operational."},
+                 boundary: %{
+                   __struct__: Boundary,
+                   kind: :reply,
+                   output: "All systems operational."
+                 },
                  observable: {:reply, "All systems operational.", ref}
                } = turn,
              receipt: %Receipt{

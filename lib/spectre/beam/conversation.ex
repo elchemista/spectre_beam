@@ -384,13 +384,7 @@ defmodule Spectre.Beam.Conversation do
         key = {target, id}
         {keep, expired} = Enum.split(state.routes, 255)
 
-        if state.channel.scope == :instance do
-          Registry.register(@registry, {:interaction, key}, nil)
-
-          Enum.each(expired, fn {key, _, _} ->
-            Registry.unregister(@registry, {:interaction, key})
-          end)
-        end
+        update_interaction_routes(state.channel.scope, key, expired)
 
         state = monitor_target(state, target)
         %{state | routes: [{key, inbound, 0} | keep], interaction: key}
@@ -399,6 +393,16 @@ defmodule Spectre.Beam.Conversation do
         finish_turn(state, error)
     end
   end
+
+  defp update_interaction_routes(:instance, key, expired) do
+    Registry.register(@registry, {:interaction, key}, nil)
+
+    Enum.each(expired, fn {expired_key, _, _} ->
+      Registry.unregister(@registry, {:interaction, expired_key})
+    end)
+  end
+
+  defp update_interaction_routes(_scope, _key, _expired), do: :ok
 
   @spec build_input(Inbound.t()) :: {:ok, term()} | {:error, term()}
   defp build_input(inbound) do
